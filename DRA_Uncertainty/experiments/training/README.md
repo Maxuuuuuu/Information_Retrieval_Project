@@ -1,0 +1,520 @@
+# Belief Model Training
+
+This file describes how the belief model is trained: the setup, the eight stages with their commands, then each
+stage in turn (training datasets, trajectories, teacher beliefs, filter, SFT, RL, evaluation). The belief model itself (its calls, prompts and
+belief state) is described in `src/uncertainty_quantification/methods/belief_model/README.md`: the belief model is one
+uncertainty quantification method (`--uq-method belief_model` of dra_inference), and the only one training trains.
+
+## Setup
+
+The deep research agent is frozen; only the belief model is trained. The recipe follows Agent-BRACE
+(arXiv 2605.11436): SFT on a teacher's transitions, then RL of the belief model with a group-normalized advantage and
+the PPO clip.
+
+| | |
+|---|---|
+| Student | `qwen3.5_4b`, Qwen3.5-4B (`shared.belief_student` or `--belief-student`, a local base `--uq-model` of dra_inference), one model for every call |
+| Teacher | `qwen3.6_27b` (`shared.belief_teacher` or `--belief-teacher`, a `--uq-model` of dra_inference) |
+| Calls trained | belief update and final score; belief init in the own-init RL run (and from the teacher's silver init in SFT) |
+| Prompts | the inference prompts, built by the inference belief model itself |
+| Training data | `infoseek_hard` and `frames` (multi_hop), `webshaper` (multi_clue), `trqa_wiki12_val` and `trqa_ecommerce_val` (multi_member), pooled; `trqa_ecommerce_val` needs the ecommerce corpus, added later, and is skipped (with a warning) until it is built |
+| Agents | `oss_20b` and `glm` (`shared.policy_models`) |
+| RL reward | gate x Brier of the final score against the correctness of the agent's answer; no reward on belief transitions |
+
+Every training call runs the inference `BeliefModel` (`uncertainty_quantification.methods.belief_model`, built by its
+`build_belief_model`, as the uq method builds it) over a saved trajectory
+(`src/belief_model_training/shared/chain.py`), driven as the uq stage drives it (reset, one `observe` per search
+iteration, `finish_answer` on the saved reasoning and answer); only its LLM client is swapped. A replay client returns
+the teacher's saved replies (SFT), a sampling client the student's replies (RL). The init source, the updater and the
+final scorer each get their own view of that client, so every call is recorded with the kind of the component that
+made it (the final update is an update call of step N + 1, the final score a score call of the same step). So the
+prompts of training are the prompts of inference, and neither the belief model, the agents nor dra_inference has
+training code.
+
+## Stages
+
+`experiments/training/train_belief_model.py --stage NAME`, one stage per call; settings in
+`experiments/configs/belief_training.yaml` (sections `shared`, `data`, `generate`, `uq_stage`, `filter`, `sft`,
+`rl`); to change a setting, edit the YAML or pass another file with `--config`. The flags `--belief-teacher`
+(`shared.belief_teacher`), `--belief-student` (`shared.belief_student`), `--init-model` (`rl.init_model`) and `--beliefs` (`rl.beliefs`)
+overwrite their YAML keys. Launcher: `scripts/run_train_belief_model.sh` (one job per stage, `STAGE=...`).
+
+| Stage | Does | Flags | Output |
+|---|---|---|---|
+| `data_prepare` | the questions of a training dataset worth its gold annotation: the source as loaded, then the checks (no LLM) | `--dataset` (required) | `data_raw/training_datasets_raw/{dataset}/` |
+| `data_relevance` | the qrels, gold annotation and sft / rl / val split of the prepared questions (LLM calls: the fact LLM and the judge of the gold passages; none for the TRQA datasets) | `--dataset` (required), `--limit`, `--judge-model`, `--fact-model` | `data/training_datasets/` (`queries/{dataset}.jsonl`, `qrels/{dataset}.txt`), build files in `data_raw/training_datasets_raw/{dataset}/` |
+| `generate` | dra_inference `--stage generate` on a split for each agent; then the run statistics | `--dataset`, `--subset` (required; sft, rl, val), `--policy-model`, `--limit` | the runs (dra_inference layout), `stats/` |
+| `teacher` | dra_inference `--stage uq --uq-method belief_model,verbalized_confidence --uq-model {teacher}` on the sft or val split for each agent | `--dataset`, `--subset` (required; sft, val), `--policy-model`, `--limit`, `--workers`, `--belief-teacher` | the runs' `uq/belief_model/{teacher}/`, `eval/metrics.md` |
+| `filter` | what is trained on: SFT samples from the teacher's replies, RL episodes (CPU; the teacher's LLM calls for the gold and silver init beliefs no uq run made) | `--belief-teacher` | `filter/{teacher}/` |
+| `sft` | LoRA SFT of the student on the filtered samples, merged | `--belief-student` | `{student}/sft/final` |
+| `rl` | GRPO over belief chains of the filtered episodes, from the student's `sft/final` | `--belief-student`, `--init-model`, `--beliefs` | `{student}/rl/final` or `{student}/rl_own_init/final` |
+| `evaluate` | dra_inference `--stage uq --uq-method belief_model,verbalized_confidence --uq-model M` on a run | `--dataset`, `--belief-model` (required), `--subset`, `--policy-model`, `--limit`, `--workers` | the run's `eval/metrics.md` |
+
+A stage refuses the flags it does not take. `--limit` means the next N prepared questions in `data_relevance` and the queries the
+dra_inference stage runs in `generate`, `teacher` and `evaluate`; `--workers` is dra_inference's `--workers` in `generate` (`generate.workers`) and also in `teacher` and `evaluate`, where it sets the uq stage's threads (`uq_stage.workers`). `sft` and `rl` take no dataset flag: they pool every
+training dataset and agent of `shared`, on fixed splits, from the filter files of the teacher `shared.belief_teacher`. `evaluate` on a training dataset without `--subset` takes the val split.
+
+A training dataset of `shared.training_datasets` that is not built yet (no `queries/{dataset}.jsonl`; today
+`trqa_ecommerce_val`, until its corpus is added) does not stop a stage: generate, teacher and evaluate skip it with a
+warning, filter leaves it out and records it (`not_built` and a warning in `sft.warnings` and `rl.warnings` of
+`stats.json`), and sft and rl print the warning (and stop when it has been built since stage filter ran: run filter
+again). data_prepare and data_relevance on it fail as long as its source or corpus is missing.
+
+The stages generate, filter, sft and rl write under `BELIEF_TRAINING_ROOT` (`src/utils/models.py`:
+`OUTPUT_ROOT/belief_training`). The `final/` of each training run is served by dra_inference on local vLLM as a
+`--uq-model` named `{student}_{run}` (`--uq-method belief_model`): `qwen3.5_4b_sft`, `qwen3.5_4b_rl`, `qwen3.5_4b_rl_own_init`
+(`utils.models.TRAINED_BELIEF_RUNS`, the students in `STUDENT_BELIEF_MODELS`).
+
+```bash
+T=experiments/training/train_belief_model.py
+python $T --stage data_prepare --dataset infoseek_hard
+python $T --stage data_relevance --dataset infoseek_hard --limit 500
+python $T --stage data_prepare --dataset trqa_wiki12_val
+python $T --stage data_relevance --dataset trqa_wiki12_val
+python $T --stage data_prepare --dataset trqa_ecommerce_val     # once the ecommerce corpus is on disk
+python $T --stage data_relevance --dataset trqa_ecommerce_val
+python $T --stage generate --dataset infoseek_hard --subset sft     # each agent
+python $T --stage generate --dataset infoseek_hard --subset val
+python $T --stage generate --dataset infoseek_hard --subset rl
+python $T --stage teacher --dataset infoseek_hard --subset sft      # each agent; teacher beliefs
+python $T --stage teacher --dataset infoseek_hard --subset val
+python $T --stage filter
+torchrun --nproc_per_node 4 $T --stage sft
+python $T --stage rl                                          # rl.beliefs gold: run rl
+python $T --stage rl --beliefs own                            # run rl_own_init
+python $T --stage evaluate --belief-model qwen3.5_4b_rl --dataset infoseek_hard --subset val
+python $T --stage evaluate --belief-model qwen3.5_4b --dataset browsecomp_plus   # a baseline
+```
+
+## Stages data_prepare and data_relevance: Training datasets
+
+A training dataset is built in two stages, so the LLM calls are spent only on questions worth them.
+`data_prepare` makes no LLM call: it writes the source as loaded to `data_raw/training_datasets_raw/{dataset}` (again only when the code that makes the
+records changes: its hash is in `source.json`), then
+runs the dataset's checks and writes the questions that pass to `data_raw/training_datasets_raw/{dataset}/prepared.jsonl`.
+`data_relevance` finds the gold passages (qrels), writes the rows and splits the prepared questions, with the LLM calls that locate
+the gold passages: the fact LLM (frames: the property of each gold page; webshaper: the gold pages of each fact;
+`--fact-model`, default `openrouter/qwen/qwen3.6-27b`) and the
+judge of the gold passages (infoseek_hard, frames, webshaper; `--judge-model`, default `openrouter/openai/gpt-4o-mini`).
+The TRQA datasets make no call (TRQA's qrels). The stage has no beliefs: the belief model makes its gold beliefs when it
+first needs them, as at inference (see [Stage teacher](#stage-teacher-teacher-beliefs)). A rerun of `data_prepare`
+costs nothing but the corpus reads. Each LLM phase shows a progress bar (on a terminal; off one, a line every 30 s)
+with its outcomes and tokens, and the run ends with a summary: kept, dropped by reason, pending, the qrels count,
+where the relevant passages of the gold pages come from (judged or chunk 1).
+
+| Folder | File | Contents |
+|---|---|---|
+| `data_raw/training_datasets_raw/{dataset}` (build folder, one per dataset) | `questions.jsonl`, `source.json` | every question of the source in one record format (`training_datasets/pipeline/source.py`, loaded by `datasets/{dataset}/source.py`), nothing removed; where it comes from and the hash of the code that made the records (a change rebuilds them) |
+| | `corpus_titles.jsonl`, `web_pages/` | caches: the chunk ids of each gold page title looked up in corpus_wiki; webshaper's fetched web pages, corpus_web (`web_pages/corpus_web.jsonl`) and `web_pages/corpus_web.json` (what corpus_web was last written from, so an unchanged build keeps it) |
+| | `prepared.jsonl` | data_prepare: the questions that pass the checks, each record with its `features` (the chunk ids of its gold pages; infoseek_hard: depth, branching, nodes) |
+| | `facts.jsonl`, `gold_passages.jsonl` | data_relevance memories: the fact LLM's saved facts (frames, webshaper: per question its facts with their pages), the judge's saved labels (and extracted values); a reply that cannot be read (not JSON, no label) is saved too and is final the second time (the LLMs answer at temperature 0): failed facts, judge label `NO-LABEL` (not relevant); an API error is not saved |
+| | `gold_passages_report.jsonl` | data_relevance (frames, webshaper), rewritten each run: per kept question its facts, their routed pages, relevant passages (label, extracted value) and YES-DIFFERENT passages, and the source of each gold page's relevant passages |
+| | `stats.json`, `dropped.jsonl` | one section per stage (`prepare`: the funnel of the checks, `corpus`, `web`; `relevance`, `gold_passages`, `split`); the dropped questions with their stage, filter and reasons |
+| `data/training_datasets` (shared by every training dataset, laid out like an inference dataset) | `queries/{dataset}.jsonl` | data_relevance: one row per query: the question and answer, its source, its split, its gold passages (see [Rows](#rows)) |
+| | `qrels/{dataset}.txt` | data_relevance: the gold documents of each query (TREC qrels, binary for every dataset) |
+| | `belief_bank/gold/{dataset}.jsonl` | the gold beliefs made from the annotation with the teacher's texts (stage teacher's uq runs, per query; stage filter for the rl and val episodes) |
+| | `belief_bank/silver/{dataset}.jsonl` | the extractor's silver beliefs (dra_inference; stage filter banks the teacher's for the queries of the sft and val episodes of `filter.sft_init_datasets`) |
+
+| Dataset | Questions | Corpus | Splits |
+|---|---|---|---|
+| `infoseek_hard` | InfoSeek-Hard | corpus_wiki_web (below) | sft / rl / val |
+| `frames` | FRAMES (no tabular or post-processing questions) | corpus_wiki_web | sft / rl / val |
+| `webshaper` | WebShaper | corpus_wiki_web | sft / rl / val |
+| `trqa_wiki12_val` | TRQA wiki1 + wiki2 validation | trqa_test's `wiki_partial` | sft / rl / val |
+| `trqa_ecommerce_val` | TRQA ecommerce validation (not built yet: needs the ecommerce corpus, added later) | trqa_test's `ecommerce` | sft / rl / val |
+
+corpus_wiki_web is one corpus file, `DATA_ROOT/wiki_web/corpus/corpus_wiki_web.jsonl`, with its index in
+`DATA_ROOT/wiki_web/indices/` (`corpus_wiki_web_qwen3_emb_4b_Flat.index`), like an inference dataset's
+(`src/indexing_corpus_dataset/training_datasets/corpus/corpus_file.py`). Its rows: the original release's
+`wiki-25-512.jsonl` (Wikipedia 2025 in chunks of 512 tokens), then corpus_web, WebShaper's web gold pages (a build
+file of webshaper, `web_pages/corpus_web.jsonl` of its raw folder). Every id is a string. When corpus_web changes,
+webshaper's data_prepare writes the corpus again and its index must be built again
+(`index_builder.py --dataset infoseek_hard`); the dense retriever stops when the index and corpus row counts differ.
+
+`data_relevance` is incremental, like dra_inference: `--limit N` processes the next N prepared questions not processed
+yet, `--limit 0` processes none and rewrites the dataset files, no `--limit` processes all. It refuses a dataset whose
+queries file holds a question the prepared file no longer has (data_prepare rerun with other checks): remove
+`queries/{dataset}.jsonl`, `qrels/{dataset}.txt` and the `relevance` and `split` sections of `stats.json` first (the
+LLM memories are reused).
+
+```bash
+python experiments/training/train_belief_model.py --stage data_prepare --dataset infoseek_hard
+python experiments/training/train_belief_model.py --stage data_relevance --dataset infoseek_hard --limit 500
+python experiments/training/train_belief_model.py --stage data_prepare --dataset frames
+python experiments/training/train_belief_model.py --stage data_relevance --dataset frames --limit 30
+python experiments/training/train_belief_model.py --stage data_prepare --dataset webshaper
+python experiments/training/train_belief_model.py --stage data_relevance --dataset webshaper --limit 30
+python experiments/training/train_belief_model.py --stage data_prepare --dataset trqa_wiki12_val
+python experiments/training/train_belief_model.py --stage data_relevance --dataset trqa_wiki12_val
+```
+
+Checks of `data_prepare`, in order; a question is dropped at its first failed check (`dropped.jsonl`, stage
+`prepare`, with the filter and the reasons):
+
+| Dataset | Checks |
+|---|---|
+| every one | `duplicate` (a repeated question, its first row kept), `answer` (empty, or stated by the question as whole words; answers shorter than 4 characters or numeric are not looked for) |
+| `infoseek_hard` | `hardness` (the tree's (depth, max branching) not in the hardness cells), `tree` (a node without an href, a repeated node id that cannot be resolved, a claim target not in the tree; an attribute node that reuses an entity node's id gets its own id, `{id}#{k}`, when each claim names one child with that id), `hop_named` (the question names an entity node with children), `pages` (a gold page not in corpus_wiki, or whose first chunk has no text), `claim_target` (see below) |
+| `frames` | `reasoning_type` (tabular, post processing), `no_gold`, `links` (a link that is not a URL or not an English Wikipedia page), `pages` |
+| `webshaper` | `no_gold`, `fetch` (a web gold page whose fetch may still succeed: pending, the next run fetches it again), `pages` (no gold page in the corpus; a page not found is left out, as WebShaper's links often no longer serve their page) |
+| `trqa_wiki12_val`, `trqa_ecommerce_val` | `ambiguous_id` (an id naming two questions in one TRQA split: both dropped), `test_overlap` (also a trqa_test question), `no_gold` (no relevant qrels), `pages` (a qrels document not in trqa_test's corpus, or without text) |
+
+The splits `sft`, `rl` and `val` are views of split `all`: the queries loader reads `--subset sft` as the rows with
+`split` `sft` and their qrels (`layout.is_split_view`), so dra_inference runs a split as on any dataset and its run
+folders are named by the split. Every data_relevance run sets each row's `split`: every query of every dataset is
+split with the shares of the `data.split` section of `experiments/configs/belief_training.yaml`:
+
+| Split | Queries | Stages | Used by |
+|---|---|---|---|
+| `sft` | 30% | generate, teacher | sft: SFT samples |
+| `rl` | 60% | generate | rl: RL episodes |
+| `val` | 10% | generate, teacher | sft: validation loss; rl: validation; evaluate |
+
+Training leaves out a query whose gold beliefs the teacher did not make. A query keeps the split it has in the queries file, so no query moves
+when the dataset grows, and `--limit` on one split never reaches the queries of another. The new queries of a
+run are taken in the order of a hash of their id (not the source order), and each goes to the split furthest below
+its share, so the shares hold at every dataset size (20 queries: 6 sft, 12 rl, 2 val; 30: 9, 18, 3). The
+shares and per-split counts are recorded in the `split` section of `stats.json`; other shares are refused (remove
+the `split` section to re-split every query). One stage of a dataset runs at a time (`.build.lock` in its folder).
+
+Classic QA sets (NQ, HotpotQA, 2WikiMultiHopQA, MuSiQue, TriviaQA) are not used: they need too little search.
+
+| Source | Questions | Gold pages / question | Gold pages: wiki / web | Question words | Answer words |
+|---|---|---|---|---|---|
+| InfoSeek-Hard | 18,110 | 3.9 | all wiki | 42 | 2.9 |
+
+### infoseek_hard
+
+The InfoSeek-Hard questions (`Lk123/InfoSeek`, `data/InfoSeek-Hard-18K.jsonl`, pinned), run over the corpus their
+authors search (VectorSpaceLab/InfoSeek, `research/InfoSeek/rl/InfoSeek/Retrieve`): `wiki-25-512.jsonl` of
+`Lk123/wiki-25-512` (pinned), Wikipedia 2025 split into chunks of 512 tokens, each chunk with its page title on the
+first line. The first data_prepare downloads it (18.5 GB) and writes it into corpus_wiki_web, the download then
+removed; a doc id is the chunk's `id` (its line, the row of the released index) as a string.
+
+Hardness: of the 18,110 distinct questions, data_prepare keeps those whose research tree has a (depth, max branching)
+cell of `datasets/infoseek_hard/prepare.py` `HARD_CELLS`: (6, 1) 304, (5, 1) 921, (5, 2) 675, (5, 3) 6, (4, 3) 1,106, (4, 4) 6,
+(4, 5) 1, (3, 6) 2, (2, 6) 1, 3,022 in all. Depth counts the nodes of the longest root-to-leaf path, root included; branching is the most
+children of one node. Both count every child: an entity clue (a node with its own page) or an attribute clue (entity
+`None`, an exact fact of its parent). The trees have 4 to 6 nodes (48 have 7 or 8), so deep trees are chains and
+wide trees are shallow; the cells are all the deep chains and every tree both deep and wide (depth 4 from branching 3). Every question of the
+cells that passes the other checks is kept. The `prepare` section of `stats.json` counts each cell in the source,
+once repeated questions are removed, and kept.
+
+Claim targets: InfoSeek writes the claims of a node from the first 1024 tokens of its page, so each claim must be
+found in the first two chunks of that page in corpus_wiki. An entity target is looked for by its names (the entity, the
+title of its page, each without its disambiguation), an attribute target by every number of the claim (thousands
+separators removed); a claim on an attribute without a number is not checked. Case, accents and punctuation are
+ignored. A question with a claim not found is dropped (`claim_unreachable`, with the claim, the page and the names or
+numbers tried); the `claims` counts of the `prepare` section give the claims checked per kind and the ones missed.
+
+InfoSeek records each hop's gold page as a Wikipedia title (`href` of a research tree node), with no corpus id and no
+position in the page. data_prepare matches each title exactly against the first line of every chunk (HTML entities
+decoded, Unicode NFC, underscores as spaces, first letter upper case on both sides). InfoSeek's construction code
+(`ConstructTreeData.py`) writes every claim from the first 1024 tokens of the page of the node it expands, so a claim
+sits in chunk 1 or chunk 2 of that page, with no rule for which. One fact per claim (the claim with its node ids
+written as entities, its value the target entity) is judged on chunks 1 and 2 of its page (`CHUNK_WINDOW` 2; see
+[Gold passages](#gold-passages)): every chunk that states the claim (YES-SAME) is gold, and a page without one (a
+page without claims too) gets chunk 1. A claim is judged only on its own page. The query's qrels (binary) are the
+gold chunks of every gold page, so every gold page has at least one. A question with a gold page that is not in the corpus (renamed, redirected or missing in the 2025 dump) is
+dropped by data_prepare (`page_not_in_corpus`). The titles looked up are kept in the raw folder's
+`corpus_titles.jsonl`, so data_prepare reads the corpus once, and only when it has new titles. The `corpus` section of `stats.json` records the
+corpus revision (another revision is refused) and the titles found; the `gold_passages` section the judge's
+counts, as for frames and webshaper (see [Gold passages](#gold-passages)).
+
+### frames
+
+The FRAMES questions (`google/frames-benchmark`, `test.tsv`, pinned) without the tabular and post-processing ones
+(tables are stripped from corpus_wiki; post-processing failures are not research failures), over corpus_wiki. A
+question is kept when every gold page is an English Wikipedia page found in the corpus by its title, as in
+infoseek_hard. An LLM (`--fact-model`) writes one or more facts per gold page from the question, the answer and
+the page titles: the entity is the page title, the property is what the question needs from the page. When the
+question or the answer states the value, the LLM copies it (kept only when found there, else dropped) and the judge
+checks it; otherwise the value is unknown (FRAMES does not say which page states which value, its answers are often
+computed) and the judge extracts it.
+Each fact is judged on the first 10 chunks of its page (`CHUNK_WINDOW`); see
+[Gold passages](#gold-passages) for the relevant passages and the chunk-1 fallback. The queries are split like every dataset's;
+frames is multi-hop; its gold beliefs are written from its facts (see [Rows](#rows)).
+
+### webshaper
+
+The WebShaper questions (`Alibaba-NLP/WebShaper`, pinned). Its English Wikipedia gold pages are found in corpus_wiki
+by title; its other gold pages (web pages, other-language Wikipedia pages) are fetched, live or else from the
+Wayback Machine snapshot closest to 2025-06-01 (`data.web`; the User-Agent needs a contact, `DRA_CONTACT` in `.env`),
+and cut like corpus_wiki into corpus_web (passages of at most 512 tokens of the
+Qwen3.5-4B tokenizer, whole sentences, the page title on the first line, ids `web_<url hash>_<k>`). corpus_web holds
+only WebShaper's gold pages (no web filler, no hard negatives): a web passage is always some question's gold page.
+corpus_web is written into corpus_wiki_web after the wiki rows only when `data.web.write_corpus: true` (see above); otherwise data_prepare warns when corpus_wiki_web's web rows (recorded in the sidecar `corpus_wiki_web.web.json`) are not corpus_web's. A rewrite means rebuilding the whole index (no incremental mode), so finish the fetches first, run one data_prepare with `write_corpus: true`, then set it back to false. The fetches are data_prepare's (kept in the raw folder's
+`web_pages/`). A page not found or not fetched has no passages; a question without any page in the corpus is dropped
+(`page_not_in_corpus`); a page whose fetch failed transiently is fetched again by the next data_prepare runs (3
+fetches in all), its question pending until then. `data.web.refetch_failed: true` fetches every failed page once
+more in the next data_prepare run (then set it back to false); a page fetched since keeps its passages. Each triple
+of the formalization is one fact, written by code in TRQA's form `the [p] of [e] is [v]` with nothing the dataset
+does not state: a constant or the answer is written out (a known value, checked by the judge); a variable object is an
+unknown value (extracted by the judge), and so is a constant holding a variable, its known part written out and the
+variable a blank (`[German school and ___]`, `partial_value`; a plain blank when the known part has no content word);
+a variable subject is described by its one most specific other triple whose
+other term is known ("the entity whose [took place on] is [16 August 1986]", "the entity that is the [written by] of
+[Carolina Sonnet]"; its type in place of "entity" when a type triple gives one: "the book whose ..."), else "an
+entity". An identity triple (a variable, a copula such as "has name" or "is", the answer) makes the variable the answer
+everywhere and is no fact; a type triple ("is a book") is no fact either, only a part of descriptions; a repeated
+triple counts once; a triple that is not three terms is skipped, and so is one with a variable or a constant inside its
+predicate (`term_in_predicate`) and one with no known term (an unnamed subject and an unknown value, which any passage
+on the property would fit). A question left without any fact is dropped (`no_facts`, no LLM call). One LLM call per question
+only maps each fact to the gold pages likely to state it, from the pages' titles (a web page by its fetched title);
+this routing never names an entity or a value. See [Gold passages](#gold-passages) for the routing safeguards, the
+relevant passages and the chunk-1 fallback.
+
+### Gold passages
+
+The gold passages of infoseek_hard, frames and webshaper come from an LLM judge (`--judge-model`, default
+gpt-4o-mini at temperature 0, as TRQA): one call per (fact, passage) pair, the fact as an entity (a name, or a
+description), optionally a property, and a statement whose last bracketed part is the value (no brackets: the whole
+statement is the value). A fact holds only what the dataset states. A fact with a known value
+gets TRQA's property check (mahta-r/total-recall-qa): YES-SAME (the passage states the fact's value for the entity),
+YES-DIFFERENT (another value), NO-RELATED (no value, on the fact's topic) or NO-UNRELATED. A fact with an unknown value
+(its statement has a blank) gets the fill variant of the same prompt: the judge writes the value the passage states,
+`YES-[value]` (label `VALUE`, the value saved), else NO-RELATED or NO-UNRELATED. A passage is relevant for YES-SAME or VALUE;
+every other label is not. The qrels are binary for every dataset. The gold pages are given by the dataset; the facts
+only help locate their relevant passages, and every gold page ends with at least one relevant passage. A fact is
+judged on the first passages of its pages: infoseek_hard its first 2 (`CHUNK_WINDOW`), frames and webshaper as many as
+the p95 page length of their gold pages (`WINDOW_QUANTILE`; the long web pages are books or reports); a Wikipedia
+page whose window holds one passage is not judged, as that passage is its gold one either way (`facts_not_judged`
+counts the facts left without a judged pair). On webshaper a fact without a page is
+judged on every page, and a page no fact maps to is judged on every fact. A Wikipedia gold page without a judged
+relevant passage gets its first passage (`chunk_1`, or `one_chunk` for a one-passage page); a web page gets none
+(`empty_web` when its fetch landed on a site's home page, else `not_found`). A question left with no relevant passage
+is dropped (`no_gold_passage`). On frames and webshaper a question is also dropped when none of its gold pages has a
+judged relevant passage (`no_judged_page`), or when too few of its gold pages in the corpus have a verified one,
+judged or the passage of a one-passage Wikipedia page (`few_verified_pages`, `MIN_VERIFIED_SHARE`: frames 0.5,
+webshaper 0.3, as WebShaper's pages are those its question builder visited, not only those the question needs); an
+`empty_web` page is not counted (a failed fetch, as a page lost at data_prepare) and a `chunk_1` lead is a qrel but
+not verified. The `gold_passages` section of `stats.json` counts the pages per
+source (`pages`: `judged`, `one_chunk`, `chunk_1`, `empty_web`, `not_found`) and the questions without a judged page
+(`questions_without_judged`), the facts with a known or unknown value, the routing safeguards used,
+the distinct values extracted per fact (`extracted`) and per webshaper variable (`variables`), and the facts with a
+YES-DIFFERENT passage; `gold_passages_report.jsonl` holds the details per question. The judged pairs are kept in `gold_passages.jsonl` (another judge or prompts are
+refused); a pair without a label is judged again by the next data_relevance run, its question left unprocessed until then;
+a pair whose passage is not in the corpus gets `MISSING` (not relevant, not saved). The
+prompts are `training_datasets/gold_passages/prompts/judge_fact_passage_*.txt` (one system template, its check and
+fill variants, the user prompt); the facts' prompts `datasets/{frames,webshaper}/prompts/facts_*.txt`
+(the retry note `RETRY_NOTE` in `gold_passages/facts.py`).
+
+### trqa_wiki12_val, trqa_ecommerce_val
+
+The TRQA datasets are built from the validation files of TRQA's release as downloaded (`DATA_ROOT/trqa_raw`:
+queries, intermediate info, qrels): trqa_wiki12_val merges wiki1 and wiki2, trqa_ecommerce_val takes ecommerce. A
+query becomes one row of `queries/{dataset}.jsonl` and its members (values and documents), `property` (the label) and
+`aggregation` one line of `annotations/{dataset}.jsonl`; the qrels are TRQA's. Both search trqa_test's corpus
+(`wiki_partial`, `ecommerce`). The shared code is `training_datasets/datasets/trqa/`; its `trqa.annotation_line`
+also writes trqa_test's annotations (`src/indexing_corpus_dataset/trqa_test/build_trqa_test.py`), so the gold beliefs
+of training and inference are made from the same lines (`trqa_gold.MemberGoldBeliefs`; the member beliefs are
+given, the writer adds the query's qualifiers to the property and the aggregate, `fact_gold.member_beliefs`). The members are named by
+the page titles of their documents (HTML entities unescaped), so trqa_ecommerce_val needs the ecommerce corpus on disk.
+
+Left out of trqa_wiki12_val by data_prepare: the one query whose text is also a TRQA test query, and the 14 wiki2 ids that each name two
+different questions (28 queries). 1,145 queries remain (91 wiki1, 1,054 wiki2), all with qrels: 343 sft, 687 rl
+and 115 val. `--limit N` adds the next N prepared queries not yet in the dataset
+(file order, wiki1 then wiki2). The `relevance` section of `stats.json` records the queries processed and remaining.
+Its rows have the keys of the other training datasets' (source `trqa_wiki1` / `trqa_wiki2`; trqa_ecommerce_val:
+`trqa_ecommerce`).
+
+### Rows
+
+Each training dataset has one row per query (`training_datasets/annotation/rows.py`): the question, its answer, its
+split and its gold passages. The rows hold no beliefs: the belief model's gold beliefs are made by stage teacher, as
+trqa_test's at inference (`gold_beliefs: annotation`, `belief_choice: true`; silver beliefs are the init on the question
+alone). On infoseek_hard and frames (multi-hop) and webshaper (multi-clue) the teacher writes them from the query's
+facts (`uncertainty_quantification/methods/belief_model/init/fact_gold.py`) with the belief init prompt of the shape: the query and its facts
+in (the shape's `---*_with_facts---` sections of `prompts/belief_init/<shape>.txt`), the beliefs as the init writes them,
+in the query's words, out.
+The answer, every fact value and every bracketed fact subject the query does not name are hidden: a belief refers to
+the belief that finds one by its id ("the person who became the chairman of B3 in 1949"); a list that states one, or
+breaks the layout or the order, fails for good and the query gets silver beliefs. On the TRQA datasets one belief
+per member of the annotation line, then the aggregate, with the teacher's texts
+(`uncertainty_quantification/methods/belief_model/init/trqa_gold.py`, as trqa_test's). Every row has the same keys whatever the
+source; what the source does not state is an empty value (`[]` or `null`), never a missing key.
+
+Query row: `id`, `source`, `split`, `text` (the question), `answer`, `doc_ids` (the qrels, binary), `members`
+(multi-member queries: `entity`, `value`, `doc_ids`; a member named by the Wikipedia title of its first document,
+"San Fernando, La Union", not TRQA's label "San Fernando"), `entity_names` (InfoSeek: every entity of the tree;
+TRQA: the members and their labels), `property` and `aggregation` (multi-member queries). The query shape is the
+dataset's (`layout.DATASET_SPECS`), not the row's. The prepared records keep their source structure (InfoSeek's
+tree, WebShaper's formalization, data_prepare's `annotation`); data_relevance uses it only to find the facts.
+
+The `split` section of `stats.json` counts the queries per split and source.
+
+
+## Stage generate: Trajectories
+
+Stage generate runs dra_inference `--stage generate` on one split of a training dataset (`--subset sft | rl | val`) for
+each agent of `shared.policy_models` (or `--policy-model`), as a child process with the inference config
+(`shared.inference_config`): the agent's trajectories, and the evaluation of its answers
+(`eval/generation/accuracy.jsonl`, the correctness y of training). Settings: `generate.workers`, `quiet`.
+
+The stage resumes, and `--limit N` caps the queries it runs. The runs are dra_inference's
+(`{output}/{dataset}_{split}_{retriever}/{agent}_{backend}_{model}/`). The belief does not change what the agent does,
+so the documents and agent turns of every step are fixed, and the student's chains are run over the saved
+trajectories in the later stages.
+
+**Episodes** (`shared/runs.py`). An episode is a finished query of a run with a judged answer (a query whose judge failed is
+left out), a final answer and gold beliefs (`runs.read_gold_rows`: the teacher's banked ones, see stages teacher and filter): its search
+iterations and the
+answer turn's reasoning and answer as the uq stage reads them (`uncertainty_quantification.shared.read_saved_query`), y, its gold beliefs, and the run's corpus,
+retriever and passage cut. Documents are read from the corpus by id, as in the uq stage.
+
+**Statistics** (`trajectories/stats.py`), printed and written to `stats/{dataset}_{split}_{agent}.json`: episodes
+and the queries left out (gold beliefs not counted: they are banked by stages teacher and filter), the agent's accuracy, the search iterations with a document per episode (mean, median,
+90th percentile, max; they set `filter.rl_max_chain_steps`).
+
+## Stage teacher: Teacher beliefs
+
+Stage teacher runs dra_inference `--stage uq --uq-method belief_model,verbalized_confidence --uq-model {teacher}` (`shared.belief_teacher` or `--belief-teacher`) on the
+`sft` or `val` split (`--subset`; `rl` needs no teacher) for each agent, over the generated trajectories: the
+teacher's beliefs in the run's `uq/belief_model/{teacher}/` (the SFT samples of stage filter), then their evaluation in the run's `eval/metrics.md`
+(`uq_method` `belief_model/{teacher}`: the teacher's s_T against y, the baseline of the trained model), next to the agent's
+verbalized confidence (`uq_method` `verbalized_confidence`, no LLM call; `shared/inference.py` `BASELINE_UQ_METHODS`). Training
+trains the belief model (`UQ_METHOD`) and reads its files only. The uq stage gets `--belief-source gold`: the teacher starts
+from the gold beliefs, as every training chain does. It runs only on the queries whose annotation has facts (`runs.gold_annotated`,
+passed as `--query-ids-file`): a query without them would run on silver beliefs, which no training stage uses; the stage prints
+how many it leaves out. Only finished trajectories get beliefs; the stage prints how many
+queries have none yet. The stage resumes, and `--limit N` caps the queries it runs. Settings:
+`uq_stage.workers` (`--workers`), `quiet` (shared with stage evaluate). The stage needs no GPU: the documents are read
+from the corpus by id.
+
+Each query's gold beliefs are made inside the uq stage, right before its updates, and banked in
+`data/training_datasets/belief_bank/gold/{dataset}.jsonl` (read from there by the next run): on infoseek_hard, frames and webshaper written from their facts (see [Rows](#rows)); on the TRQA datasets written from each query's members as
+facts (`uncertainty_quantification/methods/belief_model/init/trqa_gold.py` `MemberGoldBeliefs`, as trqa_test's gold beliefs at inference). They are the gold beliefs of
+training (SFT replay, RL from gold beliefs). `--limit N` makes at most N belief lists. The gold beliefs of the `rl` split
+(no teacher run) and the teacher's silver init beliefs (the targets of the init samples) are made by stage filter.
+A query whose beliefs failed (a writer error) is asked again by the next run and left out of training until then; texts
+that failed for good (a hidden name stated or a broken layout) are banked as failed: the query is left out of training.
+
+## Stage filter: What is trained on
+
+Stage filter decides what the training stages train on, on CPU, and writes it under `filter/{teacher}/` (one folder
+per teacher) for every student: `sft_samples.jsonl` (SFT samples), `rl_episodes.jsonl` (one row per RL episode: set,
+dataset, split, agent, qid, y) and `stats.json` (the teacher, the pool: `shared.training_datasets`, `policy_models`
+and `retriever`, the datasets not built yet (`not_built`), the `filter` settings, the counts of each set, kept and
+left out by reason, and the warnings: `sft.warnings`, `rl.warnings`). Each split's episodes are read once, without
+beliefs. The RL train set is selected first (it needs no beliefs); then the stage makes, on `filter.workers` threads, the
+teacher's beliefs no uq run made (`runs.bank_teacher_beliefs`; banked ones are read, so a rerun makes only the missing
+ones): the gold beliefs of the RL train episodes kept and of the val episodes, and the silver init beliefs of the queries
+of the sft and val episodes of `filter.sft_init_datasets`. Every episode then takes its gold beliefs from the bank; one
+without them is left out (`no_gold_beliefs`, `episodes_no_gold_beliefs` in the counts; the RL train set is not refilled). Stage sft and stage rl read the files of their teacher's folder, stop when the pool or the teacher of
+`stats.json` is not the config's, and record `stats.json` in their run's `config.json`; stage rl loads only the
+trajectories of the episodes in `rl_episodes.jsonl`, and leaves out (and reports) an episode no longer in its run or
+judged again since (another y). Each call rewrites the three files; run it again after more trajectories or teacher
+beliefs.
+
+**SFT samples** (`filtering/samples.py`), from the replies of the teacher (`shared.belief_teacher` or `--belief-teacher`; its stage
+teacher must have run). The teacher's beliefs of each sft (train set) and val (validation set) episode are
+replayed through the belief model on `filter.workers` threads: every call gets the teacher's saved reply, so its
+prompt is rebuilt by the belief model itself. The replay is checked against the saved file (the same calls, the same belief after every step, the
+same s_T); an episode that differs gives no sample. The saved file keeps only a call's last reply, so a call whose
+reply came from a parse retry (answered to the retry prompt, not to the first one) gives no sample (`retried`). On
+the train set the grid (rules 2 and 3) is built from the teacher's final WEP in its files first; only the episodes
+it picks are replayed, and one whose replay differs is replaced by the next one of its cell.
+
+| Task | Sample |
+|---|---|
+| update | each update call (the final update too) whose saved reply answered its first attempt, and the teacher's reply |
+| score | the final score call, when its saved reply answered its first attempt, and the teacher's reply |
+| init | on `filter.sft_init_datasets` (infoseek_hard, webshaper, frames), each query of the split's episodes, outside the grid: the init prompt and the teacher's silver init beliefs (from the question alone, banked by stage filter in `belief_bank/silver/`), in the layout of the prompt's example; at most the prompt's cap of beliefs |
+
+**Rules** (`filtering/rules.py`). The goal is samples balanced in accuracy and confidence, with rules simple enough to
+state in one line each:
+
+1. **Clean call.** A call is a sample when its reply passed the format gate (update: parsed, no issue of
+   `GATE_ISSUES`; score: parsed) and an update reply has no issue of `UNCLEAN_REPLY` (`core/issues.py`: an issue code
+   corrected, or a flaw a training sample should not contain).
+2. **Cell** (SFT train set). Each episode falls into one cell of its dataset: y x the band of the teacher's final WEP.
+   An episode whose teacher final score failed has no band and gives no sample.
+
+   | Band | WEPs | Share correct |
+   |---|---|---|
+   | low | almost no chance, unknown, unlikely | 0.2 |
+   | mid | possible | 0.5 |
+   | high | probable, almost certain, certain | 0.8 |
+
+3. **Balance** (SFT train set, per dataset, both agents pooled): each band takes episodes with its share correct, so a
+   band is right as often as its WEP says, and the shares average to 0.5. A band of N episodes asks for share x N
+   correct ones, rounded half up, and the rest wrong; from N = 2 on, each side asks for at least 1. With
+   `filter.band_cap` `{dataset: M}`, N = M (M 2: 1 + 1 in every band; M 10: low 2 + 8, mid 5 + 5, high 8 + 2).
+   Without a cap N is as large as the scarcer cell allows at the band's share, and a band with one empty cell takes
+   the other cell whole. Either way a cell with fewer than it is asked for gives all it has (no other cell shrinks).
+   An episode taken gives all its clean samples. Picks follow a random order with `shared.seed`.
+
+`stats.json` holds the grid of each dataset (per band and y side: available, wanted, taken, `short` when it took fewer)
+and a warning per empty band, band with one side empty, or short cell (`sft.warnings`, also printed); set `band_cap` from it.
+
+**RL episodes** (`filtering/run.py`): the episodes of the `rl` split (train set) and the `val` split (validation set).
+On the train set an episode with more search iterations with a document than `filter.rl_max_chain_steps` is left out
+(not cut: the final score always reads a complete belief), then per dataset the larger y side is cut at random to
+the size of the smaller one (the rl split has no teacher, so no band); a dataset with one side empty is left out, with
+a warning. This selection runs before the gold beliefs are made, so only the episodes kept get them; one whose gold
+beliefs fail is left out afterwards and not replaced. The val sets are not balanced.
+
+## Stage sft: SFT
+
+**Training** (`sft/train.py`): LoRA (r 64, alpha 128, dropout 0.05; attention, Gated DeltaNet and MLP projections),
+lr 2e-5, at most 5 epochs, effective batch 32 per GPU (1 x 32 accumulation), as Agent-BRACE. The loss is the
+token-mean cross entropy on the reply and the end-of-turn token; the prompt is the chat template the inference server
+builds (native reasoning off). Samples longer than `shared.max_seq_len` are dropped (in the student's tokens, so
+here and not in stage filter). A checkpoint every epoch; the one with the lowest validation loss is merged into
+`{student}/sft/final`.
+
+## Stage rl: RL
+
+**Chains.** A chain is the inference belief model over one filtered rl episode with the student's sampled replies
+(`rl/rollout.py`): from the gold beliefs (`rl.beliefs: gold`, run `rl`) or from the student's own init call
+(`rl.beliefs: own`, run `rl_own_init`), one update call per search iteration with a passage, then the final score.
+Each iteration draws `episodes_per_batch` episodes (a new shuffled order every epoch) and runs `group_size` chains per
+episode (the GRPO group), all on the same fixed trajectory, at temperature 0.7. All chains run at once, each in its own
+thread; their pending calls are generated together, one vLLM batch per round. Each chain's final-score call gets
+`scorer_samples - 1` more replies on the same prompt. The episodes are stage filter's (`filter/{teacher}/rl_episodes.jsonl`).
+
+**Reward** (`shared/reward.py`). Per final-score reply $j$, with $p_j$ the probability of its WEP and $y$ the correctness of
+the agent's answer:
+
+$$
+r_j = g_j \left(1 - (p_j - y)^2\right), \qquad R = g_{\mathrm{chain}} \cdot \frac{1}{K} \sum_{j=1}^{K} r_j
+$$
+
+$g_j$ is 1 when the reply parses and was not cut off. $g_{\mathrm{chain}}$ is Agent-BRACE's format gate over the
+chain's belief calls: 1 when every call parsed at its first attempt, was not cut off and has no issue of
+`GATE_ISSUES`, and the chain has beliefs. $K$ = `scorer_samples` (the chain's own reply and the extra ones).
+
+**Advantage.** Within the group (the chains of one episode): every init and update call of chain $c$ gets
+$(R_c - \mathrm{mean}\,R) / \mathrm{std}\,R$; every final-score reply gets $(r_j - \mathrm{mean}\,r) / \mathrm{std}\,r$
+over the group's replies. Since the trajectory is the same for the whole group, differences in reward come from the
+belief model only. A group whose rewards are all equal gives no gradient and is replaced by a new episode, up to
+`refill_rounds` more rollouts.
+
+**Update** (`rl/trainer.py`, Agent-BRACE's BeliefStateLMTrainer): PPO clip 0.2, dual-clip 3.0, no critic, no KL, lr
+1e-5, one epoch over the batch in mini-batches of `ppo_mini_batch_chains` chains (all the calls of a chain together),
+token-mean loss, full parameters in bf16 with stochastic-rounding AdamW. vLLM and the trainer share one GPU: the
+engine sleeps during the update and reloads the weights from `sync_dir` after it; between updates the trainer's
+weights and optimizer state wait in pinned CPU memory (allocated once, reused).
+
+**Validation**, before training and every `val_every` iterations: one greedy chain per val episode; s_T against y
+(AUROC, Brier), the mean reward and the gate rate (`validation.jsonl`). `final/` holds the checkpoint with the best
+AUROC (Brier on a tie). Outputs: `metrics.jsonl` (one line per iteration: reward, gate rate, groups with spread, PPO
+statistics, the log-prob gap to vLLM, entropy), `validation.jsonl`, `step_{n}/`, `final/`, `config.json`.
+
+## Stage evaluate: Evaluation
+
+Stage evaluate runs dra_inference `--stage uq --uq-method belief_model,verbalized_confidence --uq-model M` on the generated run of each agent: the belief
+model over the saved trajectories (`uq/belief_model/{M}/`), then its evaluation, added to the run's `eval/metrics.md` next to the
+other uq runs (`uq_method` `belief_model/{M}`), with the agent's verbalized confidence as the baseline (no LLM call, skipped once done). A run whose files of `M` were made from the other belief source stops the stage
+(`check_belief_source`): the uq stage would replace them. On a training dataset without `--subset` the val split is evaluated (printed); a
+training dataset not built yet is skipped with a warning. The beliefs are pinned with `--belief-source`: gold, the
+beliefs the teacher, SFT and RL run `rl` start from; silver for `{student}_rl_own_init`, whose own init call on the
+question is the silver extraction at inference (the choice matters on trqa_test and the training datasets only).
+`M` is a trained model (`{student}_sft`, `{student}_rl`, `{student}_rl_own_init`,
+served from its checkpoint on local vLLM, one GPU) or a prompted baseline (`qwen3.5_4b`, `qwen3.5_9b`,
+`qwen3.6_27b`). The datasets: the val splits and the test sets
+(BrowseComp-Plus, trqa_test, the report sets; multi_aspect queries are not in the training data, multi_clue ones
+come from webshaper).
+Headline: s_T AUROC and Brier against y.
+
+Not coded yet: the check that the final score uses the belief (s_T with and without the belief).

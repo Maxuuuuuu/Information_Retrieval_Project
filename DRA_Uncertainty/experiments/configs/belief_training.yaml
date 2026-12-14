@@ -1,0 +1,170 @@
+# ============================================================================
+# Settings of experiments/training/train_belief_model.py (belief model
+# training, agent frozen; src/belief_model_training).  One section per stage
+# (uq_stage: the stages teacher and evaluate) plus `shared`; `data` holds
+# the dataset build settings (stages data_prepare and data_relevance).  The keys are the dataclass fields
+# of src/belief_model_training/shared/config.py, and for `data` those of
+# src/indexing_corpus_dataset/training_datasets/config.py.
+#
+# Precedence (lowest -> highest):
+#   dataclass defaults  <  this file  <  the flags --belief-teacher (shared.belief_teacher),
+#   --belief-student (shared.belief_student), --init-model (rl.init_model), --beliefs (rl.beliefs)
+#
+# Hyperparameters follow Agent-BRACE (arXiv 2605.11436).  Every training run
+# writes under BELIEF_TRAINING_ROOT (src/utils/models.py: OUTPUT_ROOT/belief_training):
+# stats/ (stage generate), filter/{teacher}/ (stage filter), and per student
+# {student}/sft/ (stage sft), {student}/rl/ and {student}/rl_own_init/ (stage
+# rl); each run's final/ is served by dra_inference as {student}_sft,
+# {student}_rl, {student}_rl_own_init (e.g. qwen3.5_4b_rl).
+# ============================================================================
+
+# ── Shared ───────────────────────────────────────────────────────────────────
+shared:
+  training_datasets: [infoseek_hard, trqa_wiki12_val, trqa_ecommerce_val, frames, webshaper]   # their sft / rl / val splits; episodes pooled (one model); one not built yet (trqa_ecommerce_val until its corpus is added) is skipped with a warning
+  policy_models: [oss_20b, glm]       # frozen agents whose trajectories are the episodes
+  retriever: qwen3_emb_4b
+  belief_teacher: qwen3.6_27b         # the teacher belief model, a --uq-model of dra_inference (its sft / val replies are the SFT samples)
+  belief_student: qwen3.5_4b          # SFT start: a local base --uq-model of dra_inference (utils.models.STUDENT_BELIEF_MODELS)
+  inference_config: experiments/configs/dra_inference.yaml  # the generate / teacher / evaluate inference settings; its `output` holds the runs
+  seed: 0
+  max_seq_len: 32768                  # longest student sequence (prompt + reply): longer SFT samples dropped, longer RL prompts get no reply
+
+# ── Stages data_prepare, data_relevance: training datasets (one call each) ──
+# infoseek_hard (InfoSeek-Hard), frames (FRAMES) and webshaper (WebShaper)
+# over one corpus file (corpus_wiki_web: InfoSeek's wiki-25-512, then WebShaper's web gold pages;
+# DATA_ROOT/wiki_web, with its index), trqa_wiki12_val (the TRQA wiki1 + wiki2
+# validation files) and trqa_ecommerce_val (the ecommerce ones), both over
+# trqa_test's corpus (trqa_ecommerce_val needs the ecommerce corpus, added
+# later; skipped by the other stages until built).  The sources and the checks of data_prepare are fixed
+# in code (src/indexing_corpus_dataset/training_datasets/datasets/).  The
+# source as loaded and every build file are kept in
+# data_raw/training_datasets_raw/{dataset}, the dataset in data/training_datasets
+# (queries/{dataset}.jsonl, qrels/{dataset}.txt) of the repo.  data_prepare uses `web` only
+# (webshaper); data_relevance uses `split`, `facts`, `gold_passages`.  The models of
+# the fact writer and the judge are the flags --fact-model and --judge-model
+# (defaults: openrouter/qwen/qwen3.6-27b, openrouter/openai/gpt-4o-mini), not keys here.
+# No beliefs in the build: it finds the gold passages of each question; the belief
+# model makes its gold beliefs when it first needs them (stage teacher).
+data:
+  # Split: shares of every query of every dataset.  A query keeps its split as the dataset grows; the new ones
+  # fill the split furthest below its share.  Recorded in stats.json; other
+  # shares are refused; to change them, remove the 'split' section of
+  # stats.json (the next build re-splits every query).
+  split:
+    sft: 0.3                          # SFT samples (stage teacher: teacher beliefs)
+    rl: 0.6                           # RL episodes (trajectories only, no teacher)
+    val: 0.1                          # validation of SFT and RL (stage teacher: teacher beliefs)
+
+  # Fact LLM of frames and webshaper (--fact-model): one call per question; frames:
+  # the properties the question needs from each gold page (values only as the
+  # question or the answer states them); webshaper: the gold pages of each fact
+  # (its facts are the formalization's triples, written by code).
+  # Earlier replies are kept (facts.jsonl of the dataset); new calls need
+  # OPENROUTER_API_KEY.  The model (and the prompts) must stay those of the kept
+  # ones; to change them, remove that file.
+  facts:
+    workers: 8                        # concurrent LLM calls
+    max_tokens: 4096
+
+  # Judge of the gold passages (infoseek_hard, frames, webshaper; --judge-model): one
+  # call per (fact, passage) pair.  A fact with a known value: TRQA's property check
+  # (YES-SAME / YES-DIFFERENT / NO-RELATED / NO-UNRELATED); a fact with an unknown
+  # value: the judge fills it in (YES-[value] / NO-RELATED / NO-UNRELATED).
+  # Relevant: YES-SAME or a filled-in value.  Earlier judgments are kept
+  # (gold_passages.jsonl of the dataset); the model (and the prompts) must stay
+  # theirs; to change them, remove that file.  A fact is judged on the first passages
+  # of its pages (CHUNK_WINDOW: infoseek_hard 2, frames and webshaper 10; none on a
+  # Wikipedia page of one passage); webshaper: a fact without a page on every page, a
+  # page no fact maps to on every fact.  A page without a judged relevant passage gets
+  # its first passage, except a web page whose every pair is unrelated (empty_web).
+  gold_passages:
+    workers: 32                       # concurrent LLM calls
+    max_tokens: 128                   # a label, or an extracted value and its label
+
+  # webshaper: its web gold pages, fetched live, else from the Wayback Machine.
+  web:
+    contact: null                     # e-mail or URL in the User-Agent; null = DRA_CONTACT (.env)
+    timeout: 30.0
+    max_retries: 4
+    workers: 32                       # concurrent fetches (the Wayback Machine keeps its own rate)
+    wayback: true                     # Wayback Machine fallback for failed live fetches
+    wayback_rate_per_min: 15.0        # the archive refuses faster clients
+    wayback_timestamp: "20250601"     # the snapshot closest to this date (WebShaper's)
+    min_words: 50                     # fewer extracted words: a dead page
+    refetch_failed: false             # true: fetch every failed page once more (one data_prepare run, then false)
+    write_corpus: false               # true: rewrite corpus_wiki_web when its web rows are not corpus_web's (then rebuild the whole index; one data_prepare run, then false)
+
+# ── Stage generate: dra_inference --stage generate on a split (the agents' trajectories) ─
+generate:
+  workers: 1                          # generate stage query workers (dra_inference --workers)
+  quiet: false                      # true: dra_inference --quiet (minimal logs); --quiet sets it
+
+# ── Stages teacher and evaluate: dra_inference --stage uq --uq-method belief_model,verbalized_confidence (teacher on sft, val; evaluation) ─
+# The uq methods are fixed: training trains the belief model (shared/inference.py UQ_METHOD); the
+# agent's verbalized confidence (BASELINE_UQ_METHODS, no LLM call) is the baseline in the same eval/metrics.md.
+uq_stage:
+  workers: null                       # queries the uq stage runs at once (dra_inference --workers; null = its default, 0 = auto)
+  quiet: false                      # true: dra_inference --quiet (minimal logs); --quiet sets it
+
+# ── Stage filter: what is trained on (filter/{teacher}/sft_samples.jsonl, rl_episodes.jsonl) ─
+# First it banks the teacher's beliefs no uq run made (LLM calls, banked ones read): the gold beliefs
+# of the rl / val episodes, the silver init beliefs of the sft / val episodes' queries.
+# The rules (src/belief_model_training/filtering/rules.py):
+#   1. clean call: the reply passed the format gate, and an update reply has no UNCLEAN_REPLY issue;
+#   2. cell (SFT train set): y x band of the teacher's final WEP (low: almost no chance, unknown,
+#      unlikely; mid: possible; high: probable, almost certain, certain);
+#   3. balance (SFT train set, per dataset): a band of N episodes takes share x N correct (rounded half
+#      up; low 0.2, mid 0.5, high 0.8), the rest wrong, each side at least 1 from N = 2 on; N = band_cap
+#      of the dataset (no cap: as many as its scarcer cell allows; one cell empty: the other whole);
+#      a short cell gives all it has (a warning in stats.json); an episode whose replay differs is
+#      replaced by the next one of its cell;
+#   RL train set: rl_max_chain_steps, then per dataset the larger y side cut to the smaller's size
+#      (a dataset with one side empty is left out, with a warning).
+#   The val sets are not balanced.  Random picks use shared.seed.
+filter:
+  sft_init_datasets: [infoseek_hard, webshaper, frames]  # init samples: question -> the teacher's silver init (stage filter banks it for the sft / val episodes); not the TRQA datasets
+  band_cap: {}                        # {dataset: M}: episodes per band at most (not listed / null: no cap); set from the grid in filter/{teacher}/stats.json
+  rl_max_chain_steps: null            # rl split: leave out episodes with more search iterations (with a document); set from stage generate stats
+  workers: 8                          # threads replaying the teacher's beliefs and making the missing teacher beliefs (rl / val gold, silver init)
+
+# ── Stage sft: SFT (LoRA, merged into {student}/sft/final) ──────────────────
+sft:
+  lora_r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  lora_target_modules: [q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj, gate_proj, up_proj, down_proj]  # attention, Gated DeltaNet, MLP
+  learning_rate: 2.0e-5               # Agent-BRACE
+  num_epochs: 5                       # upper bound; the epoch with the lowest validation loss is merged
+  per_device_batch_size: 1            # 1 x 32 = Agent-BRACE's 4 x 8 effective batch
+  gradient_accumulation_steps: 32
+  warmup_ratio: 0.03
+  logging_steps: 5
+
+# ── Stage rl: RL (reward = gate x Brier of the final score; no transition reward) ─
+rl:
+  beliefs: gold                       # gold (run rl) | own (the student's init call, run rl_own_init)
+  init_model: null                    # null = {student}/sft/final
+  num_iterations: 200
+  episodes_per_batch: 8               # episodes per iteration
+  group_size: 8                       # chains per episode (GRPO group, same fixed trajectory)
+  scorer_samples: 4                   # final-score replies per chain; the chain's reward is their mean
+  temperature: 0.7                    # Agent-BRACE rollout temperature (validation: greedy)
+  refill_rounds: 2                    # rollouts to replace groups without reward spread
+  learning_rate: 1.0e-5               # Agent-BRACE belief lr
+  ppo_epochs: 1
+  ppo_mini_batch_chains: 4            # chains per optimizer step (Agent-BRACE mini-batch 4)
+  clip_ratio_low: 0.2                 # PPO clip 0.2
+  clip_ratio_high: 0.2
+  clip_ratio_c: 3.0                   # dual-clip
+  loss_agg_mode: token-mean
+  grad_clip: 1.0
+  use_kl_loss: false
+  kl_loss_coef: 0.001
+  kl_loss_type: low_var_kl
+  val_every: 10                       # validation (greedy chains on the val episodes; selects final/ by s_T AUROC)
+  val_max_episodes: null
+  vllm_gpu_memory_utilization: 0.55
+  vllm_max_num_seqs: 128
+  save_every: 20
+  save_total_limit: 3                 # step_{n}/ checkpoints kept
+  sync_dir: /dev/shm/belief_training_sync

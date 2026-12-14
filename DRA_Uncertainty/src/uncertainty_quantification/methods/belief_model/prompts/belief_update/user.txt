@@ -1,0 +1,11 @@
+Query: {query}
+
+Previous belief state:
+{beliefs}
+
+Current observation:
+{turns}
+
+{passages}
+
+Update the belief state.

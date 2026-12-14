@@ -1,0 +1,41 @@
+---rules---
+- Aspect belief: its candidates are facts, each a short statement such as "Barley yields fell by nearly a fifth". On a fact, - means the passage states the fact is wrong, and "drop" means the reasoning says it is wrong.
+- Its kept facts are the facts in the belief state and the new facts with a + passage, whatever the agent claims. In "beliefs", an aspect belief has "most_probable" null; its probability word rates how well its kept facts together cover the belief.
+
+---example---
+Query: Write a report on the crop yield losses in Norland in 2022 and the support measures for crop farmers there that year, not including livestock subsidies.
+
+Previous belief state:
+B1: It is possible that the kept facts address the crop yield losses in Norland in 2022.
+  + Wheat yields fell by about a third: "the drought cut the 2022 wheat harvest sharply, by about a third in the south" [Norland farm news]
+  + Barley yields fell by nearly a fifth: "barley yields dropped by nearly a fifth after the dry summer" [Grain market bulletin]
+  proposed: Barley yields fell by half
+B2: It is unknown how well the facts address the support measures for crop farmers in Norland in 2022, not livestock subsidies.
+
+Current observation:
+[t3]
+I also recall that barley yields fell by half, but I have not seen a source for it. I should look for the support the government gave to farmers.
+
+[d7] Crop report 2022
+In 2022, barley yields in Norland fell 18% below the five-year average, and the potato harvest was a quarter smaller than in 2021.
+
+[d8] Drought package
+In September 2022 the Norland government paid crop farmers 40 euros per hectare in drought relief and offered them low-interest loans for irrigation. Feed subsidies for livestock farms were also extended.
+
+Output:
+{
+  "reasoning_observations": [
+    {"id": "B1", "candidate": "Barley yields fell by half", "span": "I also recall that barley yields fell by half, but I have not seen a source for it", "agent_claim": "keep"}
+  ],
+  "passage_observations": [
+    {"id": "B1", "passage": "d7", "candidate": "Barley yields fell by nearly a fifth", "stance": "+", "spans": ["In 2022, barley yields in Norland fell 18% below the five-year average"]},
+    {"id": "B1", "passage": "d7", "candidate": "Barley yields fell by half", "stance": "-", "spans": ["In 2022, barley yields in Norland fell 18% below the five-year average"]},
+    {"id": "B1", "passage": "d7", "candidate": "The potato harvest fell by a quarter", "stance": "+", "spans": ["the potato harvest was a quarter smaller than in 2021"]},
+    {"id": "B2", "passage": "d8", "candidate": "Drought relief of 40 euros per hectare for crop farmers", "stance": "+", "spans": ["In September 2022 the Norland government paid crop farmers 40 euros per hectare in drought relief"]},
+    {"id": "B2", "passage": "d8", "candidate": "Low-interest loans for irrigation for crop farmers", "stance": "+", "spans": ["offered them low-interest loans for irrigation"]}
+  ],
+  "beliefs": [
+    {"id": "B1", "reason": "The kept facts cover the yield losses of wheat, barley and potatoes, barley from two sources (the bulletin and d7), and d7 rules out that barley yields fell by half.", "most_probable": null, "wep": "almost certain"},
+    {"id": "B2", "reason": "d8 states two support measures for crop farmers, but only one source states them; its feed subsidies are for livestock, which the belief excludes.", "most_probable": null, "wep": "probable"}
+  ]
+}

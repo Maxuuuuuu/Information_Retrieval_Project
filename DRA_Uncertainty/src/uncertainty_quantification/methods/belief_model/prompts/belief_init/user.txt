@@ -1,0 +1,3 @@
+Query: {query}{facts}
+
+List the beliefs of this query{cap}.

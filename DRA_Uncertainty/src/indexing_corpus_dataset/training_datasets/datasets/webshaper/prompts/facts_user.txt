@@ -1,0 +1,11 @@
+Question: {question}
+
+Answer: {answer}
+
+Facts:
+{facts}
+
+Pages:
+{pages}
+
+Assign each fact its pages.

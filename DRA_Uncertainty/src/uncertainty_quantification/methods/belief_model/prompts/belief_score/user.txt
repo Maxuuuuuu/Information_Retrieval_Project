@@ -1,0 +1,9 @@
+Query: {query}
+
+Final belief state:
+{beliefs}
+
+Final answer:
+{answer}
+
+Judge how likely the final answer is correct.

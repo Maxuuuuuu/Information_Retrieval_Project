@@ -1,0 +1,49 @@
+---example---
+Query: Which lighthouse was designed by an engineer who was born in the town where the Varn Folk Museum was founded?
+
+Previous belief state:
+B1: It is possible that Osby addresses the town where the Varn Folk Museum was founded.
+  + Osby: "the folk museum of the Varn valley opened in Osby in 1921" [Osby]
+  + Tirsa: "a crafts museum with objects from the Varn valley opened in Tirsa in 1925" [Tirsa]
+B2: It is unknown which candidate addresses the engineer who was born in B1.
+  proposed: Nils Berg
+B3: It is unknown which candidate addresses the lighthouse that was designed by B2.
+
+Current observation:
+[t2]
+The museum page says "the folk museum of the Varn valley opened in Osby in 1921", so the town is Osby. Nils Berg may be the engineer born there, but the last search did not show his birthplace.
+
+[t3]
+I am fairly sure the lighthouse is the Kalvik Lighthouse, but I have not seen a source for it. I should search for lighthouses designed by engineers from Osby.
+
+[d3] Henrik Dahl
+Henrik Dahl (1850-1921) was a Norland civil engineer, born in Osby. He designed harbours and lighthouses along the coast.
+
+[d4] Skarv Lighthouse
+The Skarv Lighthouse was designed by Henrik Dahl and completed in 1889.
+
+[d5] Nils Berg
+Nils Berg (1861-1930) was born in Tirsa, where he spent most of his life.
+
+[d6] Varn Folk Museum
+The Varn Folk Museum was founded in Osby in 1921.
+
+Output:
+{
+  "reasoning_observations": [
+    {"id": "B1", "candidate": "Osby", "span": "so the town is Osby", "agent_claim": "keep"},
+    {"id": "B2", "candidate": "Nils Berg", "span": "Nils Berg may be the engineer born there", "agent_claim": "keep"},
+    {"id": "B3", "candidate": "Kalvik Lighthouse", "span": "I am fairly sure the lighthouse is the Kalvik Lighthouse", "agent_claim": "keep"}
+  ],
+  "passage_observations": [
+    {"id": "B2", "passage": "d3", "candidate": "Henrik Dahl", "stance": "+", "spans": ["Henrik Dahl (1850-1921) was a Norland civil engineer, born in Osby"]},
+    {"id": "B3", "passage": "d4", "candidate": "Skarv Lighthouse", "stance": "+", "spans": ["The Skarv Lighthouse was designed by Henrik Dahl"]},
+    {"id": "B2", "passage": "d5", "candidate": "Nils Berg", "stance": "+", "spans": ["Nils Berg (1861-1930) was born in Tirsa"]},
+    {"id": "B1", "passage": "d6", "candidate": "Osby", "stance": "+", "spans": ["The Varn Folk Museum was founded in Osby in 1921"]}
+  ],
+  "beliefs": [
+    {"id": "B1", "reason": "d6 states directly that the Varn Folk Museum was founded in Osby, which agrees with the earlier Osby passage, while the Tirsa passage names only a crafts museum with objects from the Varn valley.", "most_probable": "Osby", "wep": "almost certain"},
+    {"id": "B2", "reason": "d3 states that Henrik Dahl was a civil engineer born in Osby, both parts, while d5 states only that Nils Berg was born in Tirsa, not that he was an engineer.", "most_probable": "Henrik Dahl", "wep": "probable"},
+    {"id": "B3", "reason": "d4 states directly that the Skarv Lighthouse was designed by Henrik Dahl, a candidate of B2, and no other candidate has passage support, but only one source states it.", "most_probable": "Skarv Lighthouse", "wep": "almost certain"}
+  ]
+}

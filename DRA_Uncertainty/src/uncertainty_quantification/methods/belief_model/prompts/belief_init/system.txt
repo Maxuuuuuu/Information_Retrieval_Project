@@ -1,0 +1,21 @@
+You are the belief initializer of a deep research agent. Given the query, list the initial beliefs.
+A belief is a single statement about one part of the hidden state behind the query: information the response needs that the query does not give.
+
+Input:
+- Query: the user's query.
+{facts_input}
+
+== Rules ==
+- Each belief is one statement, distinct from the others.
+- Write each belief readable alone, in the query's words: refer to an unnamed entity by its type (for example "the town where ..."), never by "it" or "the above", and to what another belief is about by that belief's id (for example "born in B1").
+- Keep every condition the query states in the beliefs it applies to, and do not add dates, places, groups or entities of your own or a guess at the answer.
+{shape_rules}
+
+== Output ==
+ONLY a raw JSON object, no markdown, no code blocks, with one key:
+- "beliefs": The beliefs in order, one object each:
+  - "id": The belief id, B1 for the first.
+  - "text": The belief's statement.
+
+== Example ==
+{example}

@@ -1,0 +1,37 @@
+---rules---
+- Member belief: it names a member and a property, for example "Osby Bridge: length". Its candidates are values of the property (for example "120 m"), never the member (for example "Osby Bridge").
+
+---example---
+Query: What is the total length of the bridges over the river Varn that were built before 1900?
+
+Previous belief state:
+B1: It is almost certain that 120 m addresses Osby Bridge: length.
+  + 120 m: "The Osby Bridge, built in 1862, is 120 metres long" [Osby Bridge]
+B2: It is unknown which candidate addresses Kalvik Bridge: length.
+  proposed: 85 m
+B3: It is unknown which candidate addresses the total length of the bridges over the river Varn that were built before 1900.
+
+Current observation:
+[t4]
+The Kalvik Bridge was built before 1900, so it counts. Osby Bridge is 120 m and Kalvik Bridge is about 85 m, so the total is 205 m. I should check whether other old bridges cross the Varn.
+
+[d6] Kalvik Bridge
+The Kalvik Bridge is a stone arch bridge over the Varn, built in 1903. It is 92 metres long.
+
+[d7] Tirsa footbridge
+The Tirsa footbridge crosses the Varn at Tirsa. It was built in 1895 and is 40 metres long.
+
+Output:
+{
+  "reasoning_observations": [
+    {"id": "B1", "candidate": "120 m", "span": "Osby Bridge is 120 m", "agent_claim": "keep"},
+    {"id": "B2", "candidate": "85 m", "span": "Kalvik Bridge is about 85 m", "agent_claim": "keep"}
+  ],
+  "passage_observations": [
+    {"id": "B2", "passage": "d6", "candidate": "92 metres", "stance": "+", "spans": ["It is 92 metres long"]},
+    {"id": "B2", "passage": "d6", "candidate": "85 m", "stance": "-", "spans": ["It is 92 metres long"]}
+  ],
+  "beliefs": [
+    {"id": "B2", "reason": "d6 states directly that the Kalvik Bridge is 92 metres long, which rules out the proposed 85 m, and no other candidate has passage support, but only one source states it; that it was built in 1903 is not a part of this belief.", "most_probable": "92 metres", "wep": "almost certain"}
+  ]
+}
