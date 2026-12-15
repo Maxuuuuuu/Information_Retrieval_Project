@@ -1209,7 +1209,7 @@ def main():
     parser.add_argument('--model_source', type=str, default='vllm', choices=['api', 'hf_local', 'vllm'])
 
     # Retriever arguments (used for pipeline=retrieval; also for pipeline=generation when generation_method is single_retrieval or deep_research)
-    parser.add_argument('--retriever', type=str, default='e5', choices=['bm25', 'spladepp', 'rerank_l6', 'rerank_l12', 'contriever', 'dpr', 'bge', 'e5', 'oracle', 'rrf'], help='Retriever to use (default: contriever)')
+    parser.add_argument('--retriever', type=str, default='e5', choices=['bm25', 'spladepp', 'rerank_l6', 'rerank_l12', 'contriever', 'dpr', 'bge', 'e5', 'oracle', 'rrf', 'sequential'], help='Retriever to use (default: contriever)')
     parser.add_argument('--index_dir', type=str, default='/projects/0/prjs0834/heydars/CORPUS_Mahta/indices', help='Directory containing retrieval indices')
     parser.add_argument('--corpus_path', type=str, default='corpus_datasets/corpus/enwiki_20251001_infoboxconv_rewritten.jsonl', help='Path to corpus file')
     parser.add_argument('--retrieval_topk', type=int, default=3, help='Number of passages passed to the LLM when using single_retrieval or deep_research (generation pipeline only). Not used for retrieval pipeline (default: 3)')

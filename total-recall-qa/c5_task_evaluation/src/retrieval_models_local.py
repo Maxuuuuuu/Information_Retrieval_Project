@@ -34,6 +34,7 @@ MODEL2POOLING = {
     "bge": "cls",
     "reasonir": 'mean',
     "spladepp": None
+    
 }
 
 def load_model(retrieval_method, model_path: str, use_fp16: bool = False, device=None):
@@ -271,6 +272,10 @@ class BaseRetriever:
             self.index_path = None
             self.pooling_method = None
             self.retrieval_model_path = None
+        elif config.retriever_name == 'sequential':
+            self.index_path = f"{config.index_dir}/bm25_index"
+            self.retrieval_model_path = MODEL2PATH["e5"]
+            self.pooling_method = MODEL2POOLING["e5"]
         elif config.retriever_name == 'spladepp':
             self.index_path = f"{config.index_dir}/spladepp_index"
             self.pooling_method = None
@@ -897,3 +902,79 @@ class RRFRetriever(BaseRetriever):
         if return_score:
             return (results, scores)
         return results
+
+class SequentialRetriever(BaseRetriever):
+    """
+    Sequential retriever: first-stage BM25, then second-stage E5 reranking.
+    """
+    def __init__(self, config):
+        super().__init__(config)
+        bm25_config = copy(config)
+        bm25_config.retriever_name = "bm25"
+        self.first_stage_retriever = BM25Retriever(bm25_config)
+        self.encoder = Encoder( 
+            model_name="e5",
+            model_path=self.retrieval_model_path,
+            pooling_method=self.pooling_method,
+            max_length=config.retrieval_query_max_length,
+            use_fp16=False,
+            device=torch.device("cpu")
+        )
+        self.candidate_pool = 100
+        self.batch_size = 16
+
+    def _search(self, query: str, num: int = None, return_score: bool = False, qid: str = None):
+        if num is None:
+            num = self.topk
+        # First-stage retrieval
+        first_stage_results = self.first_stage_retriever.search(
+            query, num=self.candidate_pool)        
+        
+        if not first_stage_results:
+            return ([], []) if return_score else []
+
+        query_embedding = self.encoder.encode(query, is_query=True)
+
+        passages = [doc["contents"] for doc in first_stage_results]
+        embeddings_batches = []
+
+        for start in range(0, len(passages), self.batch_size):
+            batch = passages[start:start + self.batch_size]
+            embeddings = self.encoder.encode(batch, is_query=False)
+            embeddings_batches.append(embeddings)
+
+        passage_embeddings = np.concatenate(embeddings_batches, axis=0)
+
+        scores = passage_embeddings @ query_embedding[0]
+        ranked_indices = np.argsort(-scores, kind="stable")
+
+        second_stage_results = [
+            first_stage_results[idx] for idx in ranked_indices
+        ]
+
+        second_stage_scores = [
+            scores[idx] for idx in ranked_indices
+        ]
+
+        # Limit to top-k
+        second_stage_results = second_stage_results[:num]
+        second_stage_scores = second_stage_scores[:num]
+        if return_score:
+            return second_stage_results, second_stage_scores
+        else:
+            return second_stage_results
+
+    def _batch_search(self, query_list: List[str], num: int = None, return_score: bool = False):
+        if isinstance(query_list, str):
+            query_list = [query_list]
+
+        results = []
+        scores = []
+        for query in tqdm(query_list, desc="Sequential retrieval"):
+            item_result, item_score = self._search(query, num, True)
+            results.append(item_result)
+            scores.append(item_score)
+        if return_score:
+            return results, scores
+        else:
+            return results
